@@ -15,14 +15,14 @@ func normalizeCodexPageContextBootstrap(body []byte) ([]byte, bool) {
 	candidate := func(item map[string]any) bool {
 		return isCodexPageContextCandidate(item) || isCodexDelegationCandidate(item)
 	}
-	if normalized, changed := normalizeCodexCallOutputBootstrap(body, candidate, true); changed {
+	// Convert standalone automation messages along with the page context in
+	// a bootstrap. Historical automation requests use their own normalizer.
+	if normalized, changed := normalizeCodexCallOutputBootstrap(body, func(item map[string]any) bool {
+		return candidate(item) || isCodexAutomationCandidate(item)
+	}, false); changed {
 		return normalized, true
 	}
-	// Automation messages may coexist only in a bootstrap with no historical
-	// tool context, preserving the original automation normalization boundary.
-	return normalizeCodexCallOutputBootstrap(body, func(item map[string]any) bool {
-		return candidate(item) || isCodexAutomationCandidate(item)
-	}, false)
+	return normalizeCodexCallOutputBootstrap(body, candidate, true)
 }
 
 func isCodexPageContextCandidate(item map[string]any) bool {
