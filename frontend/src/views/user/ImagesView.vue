@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useEventListener } from '@vueuse/core'
+import BaseDialog from '@/components/common/BaseDialog.vue'
+import Icon from '@/components/icons/Icon.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import keysAPI from '@/api/keys'
 import { generateImages, listImageModels, type GeneratedImage } from '@/api/images'
@@ -14,10 +17,25 @@ const mode = ref<'generate' | 'edit'>('generate')
 const prompt = ref('')
 const size = ref('auto')
 const quality = ref('auto')
-const source = ref<File>()
-const mask = ref<File>()
-const sourcePreview = ref('')
-const maskPreview = ref('')
+
+const MIB = 1024 * 1024
+const MAX_REFERENCES = 16
+const MAX_FILE_MIB = 20
+const MAX_TOTAL_MIB = 90
+const referenceTypes = ['image/png', 'image/jpeg', 'image/webp']
+type Upload = { file: File; url: string }
+const references = ref<Upload[]>([])
+const mask = ref<Upload>()
+const preview = ref<Upload>()
+const referenceInput = ref<HTMLInputElement>()
+const referenceList = ref<HTMLOListElement>()
+const previewFigure = ref<HTMLElement>()
+const maskInput = ref<HTMLInputElement>()
+const referenceError = ref('')
+const maskError = ref('')
+const referenceBytes = computed(() => references.value.reduce((sum, item) => sum + item.file.size, 0))
+const totalBytes = computed(() => referenceBytes.value + (mask.value?.file.size ?? 0))
+
 const loadingKeys = ref(true)
 const loadingModels = ref(false)
 const modelsReady = ref(false)
@@ -29,7 +47,7 @@ let modelController: AbortController | undefined
 let generationController: AbortController | undefined
 let timer: ReturnType<typeof setInterval> | undefined
 let disposed = false
-const canSubmit = computed(() => !!selectedKey.value && modelsReady.value && !!prompt.value.trim() && !busy.value && (mode.value === 'generate' || !!source.value))
+const canSubmit = computed(() => !!selectedKey.value && modelsReady.value && !!prompt.value.trim() && !busy.value && (mode.value === 'generate' || references.value.length > 0))
 
 function message(cause: unknown) { return cause instanceof Error ? cause.message : '请求失败，请稍后重试。' }
 async function loadKeys() {
@@ -69,33 +87,103 @@ watch(keyId, async () => {
   } catch (cause) { if (!controller.signal.aborted && !disposed) error.value = message(cause) }
   finally { if (!controller.signal.aborted) loadingModels.value = false }
 })
-function selectFile(event: Event, kind: 'source' | 'mask') {
+
+function takeFiles(event: Event) {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+  const files = Array.from(input.files ?? [])
   input.value = ''
-  if (!file) return
-  if (!(kind === 'mask' ? file.type === 'image/png' : ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) || file.size > 20 * 1024 * 1024) {
-    error.value = kind === 'mask' ? '请上传不超过 20 MB 的 PNG 蒙版。' : '请上传不超过 20 MB 的 PNG、JPEG 或 WebP 图片。'
+  return files
+}
+
+function createUpload(file: File): Upload {
+  return { file, url: URL.createObjectURL(file) }
+}
+
+// The close button is the only control in this preview.
+useEventListener(() => previewFigure.value?.closest<HTMLElement>('[role="dialog"]'), 'keydown', event => {
+  if (event.key === 'Tab') event.preventDefault()
+})
+
+async function selectReferences(event: Event) {
+  const files = takeFiles(event)
+  if (!files.length) return
+  const remaining = MAX_REFERENCES - references.value.length
+  if (files.length > remaining) {
+    referenceError.value = `本次未添加。最多选择 ${MAX_REFERENCES} 张参考图，还可添加 ${remaining} 张。`
     return
   }
-  error.value = ''
-  clearFile(kind)
-  if (kind === 'source') { source.value = file; sourcePreview.value = URL.createObjectURL(file) }
-  else { mask.value = file; maskPreview.value = URL.createObjectURL(file) }
+  // Validate the whole selection before appending so a skipped first file cannot change the mask target.
+  let bytes = totalBytes.value
+  for (const file of files) {
+    if (!referenceTypes.includes(file.type) || file.size > MAX_FILE_MIB * MIB) {
+      referenceError.value = `本次未添加。请将「${file.name}」换成不超过 ${MAX_FILE_MIB} MiB 的 PNG、JPEG 或 WebP 图片。`
+      return
+    }
+    bytes += file.size
+  }
+  if (bytes > MAX_TOTAL_MIB * MIB) {
+    referenceError.value = `本次未添加。参考图与蒙版合计不能超过 ${MAX_TOTAL_MIB} MiB，请减少图片或压缩后重选。`
+    return
+  }
+  referenceError.value = ''
+  references.value.push(...files.map(createUpload))
+  if (references.value.length === MAX_REFERENCES) {
+    await nextTick()
+    referenceList.value?.querySelector('button')?.focus()
+  }
 }
-function clearFile(kind: 'source' | 'mask') {
-  const preview = kind === 'source' ? sourcePreview : maskPreview
-  if (preview.value) URL.revokeObjectURL(preview.value)
-  preview.value = ''
-  if (kind === 'source') { source.value = undefined; clearFile('mask') }
-  else mask.value = undefined
+
+function selectMask(event: Event) {
+  const [file] = takeFiles(event)
+  if (!file || !references.value.length) return
+  if (file.type !== 'image/png' || file.size > MAX_FILE_MIB * MIB) {
+    maskError.value = `请上传不超过 ${MAX_FILE_MIB} MiB 的 PNG 蒙版。`
+    return
+  }
+  if (referenceBytes.value + file.size > MAX_TOTAL_MIB * MIB) {
+    maskError.value = `参考图与蒙版合计不能超过 ${MAX_TOTAL_MIB} MiB，请压缩蒙版或移除参考图。`
+    return
+  }
+  const replacement = createUpload(file)
+  clearMask()
+  mask.value = replacement
 }
+
+function clearMask() {
+  if (mask.value) URL.revokeObjectURL(mask.value.url)
+  mask.value = undefined
+  maskError.value = ''
+  referenceError.value = ''
+}
+
+function removeMask() {
+  clearMask()
+  maskInput.value?.focus()
+}
+
+async function removeReference(index: number) {
+  const [removed] = references.value.splice(index, 1)
+  URL.revokeObjectURL(removed.url)
+  referenceError.value = ''
+  maskError.value = ''
+  if (index === 0) clearMask()
+  await nextTick()
+  referenceInput.value?.focus()
+}
+
 async function submit() {
   if (!canSubmit.value || !selectedKey.value) return
   busy.value = true
   error.value = ''
   elapsed.value = 0
-  const request = { prompt: prompt.value, model: model.value, size: size.value, quality: quality.value, image: mode.value === 'edit' ? source.value : undefined, mask: mode.value === 'edit' ? mask.value : undefined }
+  const request = {
+    prompt: prompt.value,
+    model: model.value,
+    size: size.value,
+    quality: quality.value,
+    images: mode.value === 'edit' ? references.value.map(item => item.file) : undefined,
+    mask: mode.value === 'edit' ? mask.value?.file : undefined,
+  }
   generationController = new AbortController()
   timer = setInterval(() => { elapsed.value++ }, 1000)
   try {
@@ -129,7 +217,8 @@ onBeforeUnmount(() => {
   modelController?.abort()
   generationController?.abort()
   if (timer) clearInterval(timer)
-  clearFile('source')
+  for (const item of references.value) URL.revokeObjectURL(item.url)
+  clearMask()
 })
 </script>
 
@@ -147,8 +236,8 @@ onBeforeUnmount(() => {
         <button type="button" class="ml-2 underline" @click="loadKeys">重新加载</button>
       </div>
       <div class="grid gap-6 lg:grid-cols-[minmax(300px,380px)_1fr]">
-        <form class="studio-panel self-start" @submit.prevent="submit">
-          <fieldset :disabled="busy" class="space-y-5">
+        <form class="studio-panel min-w-0 self-start" @submit.prevent="submit">
+          <fieldset :disabled="busy" class="min-w-0 space-y-5">
             <legend class="sr-only">图片生成参数</legend>
             <div class="flex rounded-lg bg-gray-100 p-1 dark:bg-gray-800" role="group" aria-label="生成模式">
               <button type="button" :aria-pressed="mode === 'generate'" class="mode-button" :class="{ selected: mode === 'generate' }" @click="mode = 'generate'">文字生图</button>
@@ -166,21 +255,85 @@ onBeforeUnmount(() => {
               </select>
               <span v-if="loadingModels" class="text-xs text-gray-500" role="status">正在读取分组模型…</span>
             </label>
-            <div v-if="mode === 'edit'" class="space-y-3">
-              <label class="studio-label">原图 <span class="text-xs font-normal text-gray-500">PNG / JPEG / WebP，最多 20 MB</span>
-                <input type="file" accept="image/png,image/jpeg,image/webp" class="studio-input" @change="selectFile($event, 'source')" />
-              </label>
-              <div v-if="sourcePreview" class="space-y-2">
-                <img :src="sourcePreview" alt="待编辑原图" class="max-h-48 rounded-lg object-contain" />
-                <button type="button" class="text-sm text-red-600" @click="clearFile('source')">移除原图</button>
+            <div v-if="mode === 'edit'" class="space-y-4">
+              <div class="studio-label">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span>参考图</span>
+                  <span class="upload-hint tabular-nums" role="status">已选 {{ references.length }} / {{ MAX_REFERENCES }} 张</span>
+                </div>
+                <label class="upload-picker">
+                  <Icon name="upload" size="sm" aria-hidden="true" />
+                  {{ references.length === MAX_REFERENCES ? '已达上限，移除后可添加' : references.length ? '继续添加参考图' : '选择参考图（可多选）' }}
+                  <input
+                    ref="referenceInput"
+                    type="file"
+                    multiple
+                    :accept="referenceTypes.join(',')"
+                    :disabled="references.length >= MAX_REFERENCES"
+                    aria-describedby="references-hint"
+                    class="sr-only"
+                    @change="selectReferences"
+                  />
+                </label>
+                <p id="references-hint" class="upload-hint">
+                  PNG、JPEG 或 WebP，每张最多 {{ MAX_FILE_MIB }} MiB。<br />
+                  含蒙版 {{ (totalBytes / MIB).toFixed(2) }} / {{ MAX_TOTAL_MIB }} MiB，按列表顺序提交。
+                </p>
+                <p v-if="referenceError" role="alert" class="upload-error">{{ referenceError }}</p>
+                <ol v-if="references.length" ref="referenceList" aria-label="参考图提交顺序" class="max-h-72 divide-y divide-gray-200 overflow-y-auto dark:divide-gray-700">
+                  <li v-for="(item, index) in references" :key="item.url" class="flex items-center gap-2 py-1.5">
+                    <button
+                      type="button"
+                      class="upload-preview"
+                      :aria-label="`预览第 ${index + 1} 张参考图 ${item.file.name}`"
+                      @click="preview = item"
+                    >
+                      <img :src="item.url" alt="" class="upload-thumbnail" />
+                      <span class="min-w-0">
+                        <span class="block truncate">{{ item.file.name }}</span>
+                        <span class="upload-hint">
+                          第 {{ index + 1 }} 张<span class="ml-3">{{ (item.file.size / MIB).toFixed(2) }} MiB</span>
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="remove-upload"
+                      :aria-label="`移除第 ${index + 1} 张参考图 ${item.file.name}${index === 0 && mask ? '及蒙版' : ''}`"
+                      @click="removeReference(index)"
+                    >移除</button>
+                  </li>
+                </ol>
               </div>
-              <label class="studio-label">蒙版（可选）
-                <input type="file" accept="image/png" :disabled="!source" class="studio-input" @change="selectFile($event, 'mask')" />
-                <span class="text-xs font-normal text-gray-500">上传与原图同尺寸的 PNG，透明区域表示需要编辑的位置。蒙版需要原生图片账号支持。</span>
-              </label>
-              <div v-if="maskPreview">
-                <img :src="maskPreview" alt="编辑蒙版" class="max-h-24 rounded-lg" />
-                <button type="button" class="text-sm text-red-600" @click="clearFile('mask')">移除蒙版</button>
+              <div class="studio-label">
+                <span>蒙版（可选）</span>
+                <label class="upload-picker">
+                  <Icon name="upload" size="sm" aria-hidden="true" />
+                  {{ mask ? '更换 PNG 蒙版' : '选择 PNG 蒙版' }}
+                  <input
+                    ref="maskInput"
+                    type="file"
+                    accept="image/png"
+                    :disabled="!references.length"
+                    aria-describedby="mask-hint"
+                    class="sr-only"
+                    @change="selectMask"
+                  />
+                </label>
+                <p id="mask-hint" class="upload-hint">
+                  蒙版仅用于第 1 张参考图，需与它同尺寸，最多 {{ MAX_FILE_MIB }} MiB。透明区域为编辑范围。需原生图片账号支持。
+                </p>
+                <p v-if="maskError" role="alert" class="upload-error">{{ maskError }}</p>
+                <div v-if="mask" class="flex items-center gap-2">
+                  <button type="button" class="upload-preview" :aria-label="`预览蒙版 ${mask.file.name}`" @click="preview = mask">
+                    <img :src="mask.url" alt="编辑蒙版" class="upload-thumbnail" />
+                    <span class="min-w-0">
+                      <span class="block truncate">{{ mask.file.name }}</span>
+                      <span class="upload-hint">随第 1 张一起移除</span>
+                    </span>
+                  </button>
+                  <button type="button" class="remove-upload" aria-label="移除蒙版" @click="removeMask">移除</button>
+                </div>
               </div>
             </div>
             <label class="studio-label">{{ mode === 'edit' ? '描述你想修改的内容' : '描述你想生成的图片' }}
@@ -229,6 +382,12 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </div>
+    <BaseDialog :show="!!preview" title="图片预览" width="wide" close-on-click-outside @close="preview = undefined">
+      <figure v-if="preview" ref="previewFigure">
+        <img :src="preview.url" :alt="preview.file.name" class="mx-auto max-h-[70vh] rounded-lg object-contain" />
+        <figcaption class="mt-2 break-all text-center text-sm">{{ preview.file.name }}</figcaption>
+      </figure>
+    </BaseDialog>
   </AppLayout>
 </template>
 
@@ -238,4 +397,12 @@ onBeforeUnmount(() => {
 .studio-input { @apply w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-normal text-gray-900 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-white; }
 .mode-button { @apply flex-1 rounded-md px-3 py-2 text-sm text-gray-500; }
 .mode-button.selected { @apply bg-white font-medium text-primary-600 shadow-sm dark:bg-gray-700 dark:text-primary-400; }
+.upload-picker { @apply relative flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-gray-300 px-3 py-2 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700; }
+.upload-picker:has(:disabled) { @apply cursor-not-allowed opacity-50; }
+.upload-hint { @apply text-xs font-normal leading-relaxed text-gray-600 dark:text-gray-400; }
+.upload-error { @apply break-words text-sm font-normal text-red-700 dark:text-red-300; }
+.upload-preview { @apply flex min-w-0 flex-1 cursor-zoom-in items-center gap-3 rounded-lg text-left font-normal hover:bg-gray-50 dark:hover:bg-gray-800; }
+.upload-thumbnail { @apply h-14 w-14 shrink-0 rounded-lg bg-gray-50 object-contain dark:bg-gray-800; }
+.remove-upload { @apply min-h-11 min-w-11 shrink-0 rounded-lg font-normal text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950; }
+.upload-picker:focus-within, .upload-preview:focus-visible, .remove-upload:focus-visible { @apply outline outline-2 -outline-offset-2 outline-primary-700 dark:outline-primary-400; }
 </style>

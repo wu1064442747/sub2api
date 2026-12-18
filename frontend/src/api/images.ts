@@ -5,6 +5,7 @@ export interface ImageRequest {
   size: string
   quality: string
   image?: File
+  images?: File[]
   mask?: File
 }
 
@@ -46,20 +47,32 @@ export async function listImageModels(key: string, signal?: AbortSignal): Promis
 }
 
 export async function generateImages(key: string, request: ImageRequest, signal?: AbortSignal): Promise<GeneratedImage[]> {
-  if (!key || !request.model || !request.prompt.trim()) throw new Error('请选择密钥、模型并填写提示词。')
-  if (request.mask && !request.image) throw new Error('使用蒙版时必须上传原图。')
-  const fields = { model: request.model, prompt: request.prompt.trim(), size: request.size, quality: request.quality, n: '1', output_format: 'png' }
+  if (!key || !request.prompt.trim()) throw new Error('请选择密钥并填写提示词。')
+  let images = request.images ?? []
+  if (!images.length && request.image) images = [request.image]
+  const isEdit = images.length > 0
+  if (request.mask && !isEdit) throw new Error('使用蒙版时必须上传原图。')
+  const model = request.model.trim()
+  const fields = {
+    ...(model ? { model } : {}),
+    prompt: request.prompt.trim(),
+    size: request.size,
+    quality: request.quality,
+    n: '1',
+    output_format: 'png',
+  }
   let body: BodyInit
   let headers: Record<string, string> = {}
-  if (request.image) {
+  if (isEdit) {
     const form = new FormData()
     Object.entries(fields).forEach(([field, value]) => form.append(field, value))
-    form.append('image', request.image)
+    const imageField = images.length === 1 ? 'image' : 'image[]'
+    for (const image of images) form.append(imageField, image)
     if (request.mask) form.append('mask', request.mask)
     body = form
   } else {
     body = JSON.stringify({ ...fields, n: 1 })
     headers = { 'Content-Type': 'application/json' }
   }
-  return normalizeImages(await gatewayRequest(`images/${request.image ? 'edits' : 'generations'}`, key, { method: 'POST', headers, body, signal }))
+  return normalizeImages(await gatewayRequest(`images/${isEdit ? 'edits' : 'generations'}`, key, { method: 'POST', headers, body, signal }))
 }
