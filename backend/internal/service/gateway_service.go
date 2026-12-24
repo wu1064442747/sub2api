@@ -666,6 +666,8 @@ type AccountSelectionResult struct {
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
+	// Model-specific choices must not overwrite an unrelated model's session.
+	skipSharedBinding bool
 	// stickyInitialAccountID 记录选号入口在实际生效分组上观测到的既有粘性绑定账号 ID。
 	stickyInitialAccountID int64
 	// stickyInitialKnown 标记选号入口是否明确观测到了既有绑定状态（命中或确认不存在，非读取失败）。
@@ -681,6 +683,14 @@ type AccountSelectionResult struct {
 	// EffectiveGroup 与 SelectionCtx 携带 ClaudeCodeOnly 降级切换后实际生效的分组与选号上下文。
 	EffectiveGroup *Group
 	SelectionCtx   context.Context
+}
+
+// SessionHashForBinding keeps post-admission writes consistent with selection.
+func (r *AccountSelectionResult) SessionHashForBinding(hash string) string {
+	if r != nil && r.skipSharedBinding {
+		return ""
+	}
+	return hash
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。

@@ -2431,11 +2431,19 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
+		// Keep mandatory response ownership and guardian checks ahead of ordinary
+		// load balancing. Model-specific choices never use the shared sticky key.
+		route, routed := s.legacyOpenAIModelRoute(ctx, groupID, platform, requestedModel, requiredImageCapability)
+		if routed {
+			ctx = context.WithValue(ctx, openAIModelRouteKey{}, route)
+			sessionHash = ""
+		}
 		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform); err != nil {
 			return nil, decision, err
 		} else if hit {
 			decision.Layer = openAIAccountScheduleLayerPreviousResponse
 			decision.StickyPreviousHit = true
+			selection.skipSharedBinding = routed
 			decision.SelectedAccountID = selection.Account.ID
 			decision.SelectedAccountType = selection.Account.Type
 			return selection, decision, nil
@@ -2464,6 +2472,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			}
 			if selection != nil && selection.Account != nil {
 				decision.Layer = openAIAccountScheduleLayerGuardianParent
+				selection.skipSharedBinding = routed
 				decision.StickySessionHit = true
 				decision.SelectedAccountID = selection.Account.ID
 				decision.SelectedAccountType = selection.Account.Type
@@ -2513,6 +2522,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			if s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
 				accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) {
 				applyLegacySelectionDecision(&decision, selection)
+				selection.skipSharedBinding = routed
 				return selection, decision, nil
 			}
 			if selection.ReleaseFunc != nil {

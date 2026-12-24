@@ -636,6 +636,14 @@ func TestLoadDefaultOpenAIFirstOutputTimeoutsDisabled(t *testing.T) {
 	require.Zero(t, cfg.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds)
 }
 
+func TestLoadOpenAIModelRouteFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_SCHEDULING_OPENAI_MODEL_ROUTE", "3:gpt-6.3-astra:200:220")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "3:gpt-6.3-astra:200:220", cfg.Gateway.Scheduling.OpenAIModelRoute)
+}
+
 func TestLoadOpenAIFirstOutputTimeoutsFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("GATEWAY_OPENAI_FIRST_OUTPUT_TIMEOUT_SECONDS", "90")
