@@ -2571,6 +2571,10 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 	if len(reason) > 0 {
 		if value := strings.TrimSpace(reason[0]); value != "" {
 			payload["reason"] = value
+			if value == service.StreamTimeoutReason {
+				// Preserve the full duration of short, second-based pauses.
+				payload["rate_limit_reset_at"] = resetAt.UTC().Format(time.RFC3339Nano)
+			}
 		}
 	}
 	raw, err := json.Marshal(payload)

@@ -35,6 +35,9 @@ type OpenAIAPIKeyHealthCache interface {
 
 // TimeoutCounterCache 超时计数器缓存接口
 type TimeoutCounterCache interface {
+	// RecordModelTimeout returns zero for a late timeout during a cooldown.
+	// Only the first crossing of threshold in a window triggers a new pause.
+	RecordModelTimeout(ctx context.Context, accountID int64, model string, windowMinutes, threshold, cooldownSeconds int) (int64, error)
 	// IncrementTimeoutCount 增加账户的超时计数，返回当前计数值
 	// windowMinutes 是计数窗口时间（分钟），超过此时间计数器会自动重置
 	IncrementTimeoutCount(ctx context.Context, accountID int64, windowMinutes int) (int64, error)

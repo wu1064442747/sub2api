@@ -1094,6 +1094,9 @@ type GatewayConfig struct {
 	// OpenAIHighEffortFirstOutputTimeoutSeconds: high/xhigh/max 推理的首个语义输出超时（秒）。
 	// 0 表示回退到 OpenAIFirstOutputTimeoutSeconds。
 	OpenAIHighEffortFirstOutputTimeoutSeconds int `mapstructure:"openai_high_effort_first_output_timeout_seconds"`
+	// A positive value scopes stream timeout counters and temporary pauses to
+	// the account and model. Zero preserves the admin account-wide minutes.
+	StreamTimeoutModelCooldownSeconds int `mapstructure:"stream_timeout_model_cooldown_seconds"`
 	// OpenAIFirstOutputTimeoutMaxSwitches: 首个语义输出超时后最多切换账号次数，默认 1，范围 1-3。
 	// HTTP Responses 的其他出字前切换（如空闲超时）共用此预算；零值 Config（未经 Load 加载）按默认 1 处理。
 	OpenAIFirstOutputTimeoutMaxSwitches int `mapstructure:"openai_first_output_timeout_max_switches"`
@@ -2634,6 +2637,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
+	viper.SetDefault("gateway.stream_timeout_model_cooldown_seconds", 0)
 	viper.SetDefault("gateway.openai_first_output_timeout_max_switches", 1)
 	viper.SetDefault("gateway.log_upstream_error_body", true)
 	viper.SetDefault("gateway.log_upstream_error_body_max_bytes", 2048)
@@ -3641,6 +3645,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.MaxSameAccountRetriesGemini < 0 || c.Gateway.MaxSameAccountRetriesGemini > 10 {
 		return fmt.Errorf("gateway.max_same_account_retries_gemini must be between 0-10")
+	}
+	if c.Gateway.StreamTimeoutModelCooldownSeconds < 0 || c.Gateway.StreamTimeoutModelCooldownSeconds > 3600 {
+		return fmt.Errorf("gateway.stream_timeout_model_cooldown_seconds must be between 0 and 3600")
 	}
 	if c.Gateway.OpenAIFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIFirstOutputTimeoutSeconds > 600 ||
 		(c.Gateway.OpenAIFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIFirstOutputTimeoutSeconds < 30) {

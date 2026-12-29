@@ -11,6 +11,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStreamTimeoutModelRoute(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	group := int64(7)
+	for _, batch := range []bool{true, false} {
+		accounts := newLegacySchedulerDecisionTestAccounts(group, true)
+		accounts[0].Extra[modelRateLimitsKey] = map[string]any{
+			streamTimeoutScopePrefix + "gpt-6.3-astra": map[string]any{
+				"rate_limit_reset_at": time.Now().Add(15 * time.Second).Format(time.RFC3339Nano),
+				"reason":              StreamTimeoutReason,
+			},
+		}
+		svc := newLegacySchedulerDecisionTestService(accounts, batch, schedulerTestConcurrencyCache{})
+		svc.cfg.Gateway.Scheduling.OpenAIModelRoute = "7:gpt-6.3-astra:38101:38102"
+		for _, tc := range []struct {
+			model string
+			want  int64
+		}{{"gpt-6.3-astra", 38102}, {"gpt-6.2-sol", 38101}} {
+			sel, _, err := svc.SelectAccountWithScheduler(t.Context(), &group, "", "", tc.model, nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, sel)
+			require.Equal(t, tc.want, sel.Account.ID)
+			releaseLegacySchedulerDecisionSelection(sel)
+		}
+	}
+}
+
 func TestLegacyOpenAIModelRoute(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)

@@ -98,6 +98,9 @@ const (
 
 // NewRateLimitService 创建RateLimitService实例
 func NewRateLimitService(accountRepo AccountRepository, usageRepo UsageLogRepository, cfg *config.Config, geminiQuotaService *GeminiQuotaService, tempUnschedCache TempUnschedCache) *RateLimitService {
+	if cfg != nil && cfg.Gateway.StreamTimeoutModelCooldownSeconds > 0 {
+		slog.Info("stream_timeout_model_policy", "cooldown_seconds", cfg.Gateway.StreamTimeoutModelCooldownSeconds, "action", StreamTimeoutActionTempUnsched)
+	}
 	return &RateLimitService{
 		accountRepo:        accountRepo,
 		usageRepo:          usageRepo,
@@ -3007,8 +3010,13 @@ func truncateTempUnschedMessage(body []byte, maxBytes int) string {
 
 // HandleStreamTimeout 处理流数据超时
 // 根据系统设置决定是否标记账户为临时不可调度或错误状态
-// 返回是否应该停止该账号的调度
+// 返回是否已触发停调。模型级停调不会封锁账号的其他模型。
 func (s *RateLimitService) HandleStreamTimeout(ctx context.Context, account *Account, model string) bool {
+	return s.handleStreamTimeout(ctx, account, model, false)
+}
+
+// Some streaming adapters already have the upstream model. Do not map it twice.
+func (s *RateLimitService) handleStreamTimeout(ctx context.Context, account *Account, model string, alreadyMapped bool) bool {
 	if account == nil {
 		return false
 	}
@@ -3031,6 +3039,13 @@ func (s *RateLimitService) HandleStreamTimeout(ctx context.Context, account *Acc
 
 	if settings.Action == StreamTimeoutActionNone {
 		return false
+	}
+
+	if settings.Action == StreamTimeoutActionTempUnsched && s.cfg != nil && s.cfg.Gateway.StreamTimeoutModelCooldownSeconds > 0 {
+		if !alreadyMapped {
+			model = account.streamTimeoutModel(ctx, model)
+		}
+		return s.recordModelStreamTimeout(ctx, account, strings.TrimSpace(model), settings, s.cfg.Gateway.StreamTimeoutModelCooldownSeconds)
 	}
 
 	// 增加超时计数
@@ -3060,6 +3075,34 @@ func (s *RateLimitService) HandleStreamTimeout(ctx context.Context, account *Acc
 	default:
 		return false
 	}
+}
+
+func (s *RateLimitService) recordModelStreamTimeout(ctx context.Context, account *Account, model string, settings *StreamTimeoutSettings, seconds int) bool {
+	// Never turn missing model information or a failed write into a global pause.
+	if model == "" || len(model) > 512 || strings.ContainsRune(model, 0) || s.timeoutCounterCache == nil {
+		slog.Warn("stream_timeout_model_skipped", "account_id", account.ID, "model_bytes", len(model), "counter_available", s.timeoutCounterCache != nil)
+		return false
+	}
+	count, err := s.timeoutCounterCache.RecordModelTimeout(ctx, account.ID, model, settings.ThresholdWindowMinutes, settings.ThresholdCount, seconds)
+	if err != nil {
+		slog.Warn("stream_timeout_model_count_failed", "account_id", account.ID, "error", err)
+		return false
+	}
+	if count == 0 {
+		return false
+	}
+	slog.Info("stream_timeout_count", "account_id", account.ID, "model", model, "scope", TempUnschedScopeModel,
+		"count", count, "threshold", settings.ThresholdCount, "window_minutes", settings.ThresholdWindowMinutes)
+	if count < int64(settings.ThresholdCount) {
+		return false
+	}
+	until := time.Now().Add(time.Duration(seconds) * time.Second)
+	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, streamTimeoutScopePrefix+model, until, StreamTimeoutReason); err != nil {
+		slog.Warn("stream_timeout_model_set_failed", "account_id", account.ID, "model", model, "error", err)
+		return false
+	}
+	slog.Info("stream_timeout_model_cooldown", "account_id", account.ID, "model", model, "cooldown_seconds", seconds, "until", until)
+	return true
 }
 
 // triggerStreamTimeoutTempUnsched 触发流超时临时不可调度

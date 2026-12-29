@@ -11,6 +11,10 @@ import (
 )
 
 const (
+	// Keep stream pauses separate so a short timeout cannot replace an
+	// upstream quota reset, model-not-found block or other model rule.
+	streamTimeoutScopePrefix           = "stream_timeout:"
+	StreamTimeoutReason                = "stream_timeout"
 	modelRateLimitsKey                 = "model_rate_limits"
 	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
 	antigravityArgonModelRateLimitKey  = "antigravity:gemini:argon"
@@ -113,6 +117,7 @@ func (a *Account) activeModelRateLimitDiagnostic(ctx context.Context, requestedM
 // modelRateLimitDiagnosticReasonPrefixes 列出会写入模型级冷却的既有 reason。
 // 诊断只透传这些受控值（必要时截掉后缀），避免把上游响应文案带进日志。
 var modelRateLimitDiagnosticReasonPrefixes = []string{
+	StreamTimeoutReason,
 	upstreamModelNotFoundReason,
 	upstreamModelNotFound401Reason,
 	upstreamCodexPlanGatedModelReason,
@@ -153,6 +158,20 @@ func normalizeModelRateLimitDiagnosticReason(raw string) string {
 	return modelRateLimitDiagnosticOtherReason
 }
 
+func (a *Account) streamTimeoutModel(ctx context.Context, requested string) string {
+	if strings.TrimSpace(requested) == "" {
+		return ""
+	}
+	switch a.Platform {
+	case PlatformOpenAI:
+		return canonicalOpenAIAccountSchedulingModel(a, requested)
+	case PlatformAntigravity:
+		return strings.TrimSpace(resolveFinalAntigravityModelKey(ctx, a, requested))
+	default:
+		return strings.TrimSpace(a.GetMappedModel(requested))
+	}
+}
+
 func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedModel string) []string {
 	if a == nil {
 		return nil
@@ -168,14 +187,17 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 	}
 
 	keys := []string{modelKey}
+	timeoutModel := modelKey
+	limits, _ := a.Extra[modelRateLimitsKey].(map[string]any)
 	switch a.Platform {
 	case PlatformAntigravity:
-		return antigravityModelRateLimitKeys(a, modelKey)
+		keys = antigravityModelRateLimitKeys(a, modelKey)
 	case PlatformOpenAI:
 		// Cooldowns written by Responses forwarding use the model sent upstream.
 		// Keep the mapped key for cooldowns already stored under that name.
-		if limits, _ := a.Extra[modelRateLimitsKey].(map[string]any); len(limits) > 0 {
+		if len(limits) > 0 {
 			upstreamModel := canonicalOpenAIAccountSchedulingModel(a, requestedModel)
+			timeoutModel = upstreamModel
 			if upstreamModel != "" && upstreamModel != modelKey {
 				keys = append(keys, upstreamModel)
 			}
@@ -190,6 +212,12 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 	case PlatformCline:
 		if walletKey := clineWalletRateLimitKey(modelKey); walletKey != "" {
 			keys = append(keys, walletKey)
+		}
+	}
+	if len(limits) > 0 {
+		scope := streamTimeoutScopePrefix + timeoutModel
+		if _, ok := limits[scope]; ok {
+			keys = append(keys, scope)
 		}
 	}
 	return keys

@@ -226,6 +226,11 @@ gateway:
   openai_first_output_timeout_seconds: 0
   # Optional high/xhigh/max override (seconds, 0=use the standard timeout)
   openai_high_effort_first_output_timeout_seconds: 0
+  # For all providers using stream timeout handling, 1-3600 seconds replaces
+  # the admin temporary account pause with a per-account, per-model cooldown.
+  # Enable, action, count and window still come from the admin settings.
+  # 0 preserves the account-wide pause in minutes. Example: 15.
+  stream_timeout_model_cooldown_seconds: 0
   # Max account switches after an OpenAI first-output timeout on HTTP /v1/responses (default 1, range 1-3).
   # Other pre-output failovers there (e.g. stream idle timeout before output) share this budget.
   # Each extra switch adds one more timeout period to the worst-case wait and records one more account's timeout.

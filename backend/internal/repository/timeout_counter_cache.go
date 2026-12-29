@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"time"
 
@@ -10,6 +11,25 @@ import (
 )
 
 const timeoutCounterPrefix = "timeout_count:account:"
+
+// Keep the original fixed counting window. Once tripped, ignore other
+// in-flight timeouts for this pair without extending the cooldown.
+var modelTimeoutScript = redis.NewScript(`
+	local key = KEYS[1]
+	if redis.call('GET', key) == 'cooling' then return 0 end
+	local count = redis.call('INCR', key)
+	if count >= tonumber(ARGV[2]) then
+		redis.call('SET', key, 'cooling', 'EX', ARGV[3])
+	elseif count == 1 then
+		redis.call('EXPIRE', key, ARGV[1])
+	end
+	return count
+`)
+
+func (c *timeoutCounterCache) RecordModelTimeout(ctx context.Context, accountID int64, model string, windowMinutes, threshold, cooldownSeconds int) (int64, error) {
+	key := fmt.Sprintf("%s%d:model:%x", timeoutCounterPrefix, accountID, sha256.Sum256([]byte(model)))
+	return modelTimeoutScript.Run(ctx, c.rdb, []string{key}, windowMinutes*60, threshold, cooldownSeconds).Int64()
+}
 
 // timeoutCounterIncrScript 使用 Lua 脚本原子性地增加计数并返回当前值
 // 如果 key 不存在，则创建并设置过期时间

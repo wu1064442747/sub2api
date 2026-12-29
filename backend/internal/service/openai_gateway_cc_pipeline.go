@@ -412,7 +412,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			zap.Duration("interval", streamInterval),
 		)
 		if s.rateLimitService != nil && c.Request != nil {
-			s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, upstreamModel)
+			s.rateLimitService.handleStreamTimeout(c.Request.Context(), account, upstreamModel, true)
 		}
 	} else if err := st.Err; err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
